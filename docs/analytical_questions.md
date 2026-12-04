@@ -1,12 +1,12 @@
 # Analytical Questions AQ-1 to AQ-8
 
-Owner: Person C. Verifier: Person A. SQL: `sql/30_analytics_views.sql`. Checks: `sql/31_analytics_verification.sql`.
+Owner: Person C. Verifier: Person A. SQL: `sql/05_analytics_and_index.sql` (Part 2). Independent checks: test T-24 in `sql/06_validation_tests.sql`.
 
-Each question is implemented as a view so the dashboard account only needs SELECT on eight views (see `sql/53_dashboard_grants.sql`).
+Each question is saved as a view (`vw_aq1_...` to `vw_aq8_...`). Part 3 of the script grants SELECT on the eight views to `analyst_role`, which is the role the dashboard logs in with (`analyst_user`, created in A's `04_security.sql`). No view returns client names, emails, phones or licence numbers.
 
-**Note on the numbers below.** They come from Person C's local test data, not from the final seed. Rerun every query after Person B's data is loaded and replace the "Result" lines. Some patterns are there because the test generator put them there (for example the drop in unbilled drugs after September 2026). Do not present them as findings about a real hospital.
+**About the numbers.** They come from a local run on Person B's seed plus the volume add-on `02b_seed_volume.sql` (about 4,000 appointments, Sep 2025 to Jan 2027). Rerun on RDS and replace the "Result" rows before the report. Some patterns exist because the generator put them there, for example the drop in unbilled drugs after September 2026. Present them as "the query finds this pattern", not as facts about a real hospital.
 
-Coverage across the set: joins (all), aggregation (all), filtering (all), CTEs (all), recursive CTE (AQ-1, AQ-7), window functions RANK / SUM OVER / LAG / LEAD / moving AVG / ROW_NUMBER (AQ-2, 3, 5, 6, 7, 8), anti-join (AQ-3), correlated subquery used for verification (V-5).
+Coverage: joins, aggregation and filtering (all eight), CTEs (all eight), recursive CTE (AQ-1, AQ-7), window functions RANK, SUM OVER, LAG, LEAD, moving AVG and ROW_NUMBER (AQ-2, 3, 5, 6, 7, 8), anti-join (AQ-3), correlated subquery (T-24 check V-5).
 
 ---
 
@@ -16,38 +16,38 @@ Coverage across the set: joins (all), aggregation (all), filtering (all), CTEs (
 |---|---|
 | Question | How much of the available room time was booked in each of the last 12 complete months, per room? |
 | Stakeholder & decision | Practice Manager. Add surgeon block time or staff in busy suites; move consults out of idle exam rooms. Links to CH-1. |
-| Measure definition | Utilization = booked hours / available hours. Available: surgical suites 08:00-20:00 every day (12 h); exam rooms 09:00-18:00 Monday to Saturday (9 h). Recovery ward excluded. Booked: scheduled duration of every appointment that is not CANCELLED. Window: 12 complete calendar months before the current month. |
-| SQL logic | Recursive CTE builds a day calendar, CROSS JOIN with rooms gives capacity per room-day. Bookings are summed per room-day in their own CTE, then LEFT JOINed, so rooms with no bookings show 0 %. |
-| Result | Suites 38.0 %, exam rooms 16.6 % (12-month average). |
-| Interpretation | Suite time is far from full, so double bookings (CH-1) come from scheduling conflicts, not from missing capacity. That supports enforcing BR-02 in the booking procedure rather than adding a third suite. |
-| Limitations | Assumed opening hours. Emergency cases outside those hours raise utilization above what a fixed window shows. Booked time is not the same as actual time in the room. |
-| Verification | V-7: SUITE-1 booked hours for last month recomputed directly from APPOINTMENT (131.5 h both ways). |
+| Measure definition | Utilization = booked hours / available hours. Available: `SURGERY_SUITE` 08:00-20:00 every day (12 h); `EXAM_ROOM` 09:00-18:00 Monday to Saturday (9 h). Recovery ward and triage bay excluded. Booked: scheduled duration of every appointment that is not CANCELLED. |
+| SQL logic | Recursive CTE builds a day calendar, CROSS JOIN with rooms gives capacity per room-day. Bookings are summed per room-day in their own CTE and LEFT JOINed, so idle days count as 0 %. |
+| Result | Surgery suites 25.2 %, exam rooms 10.1 % (12-month average). |
+| Interpretation | The suites are far from full, so double bookings (CH-1) come from scheduling conflicts, not from missing capacity. That supports enforcing BR-02 at booking time rather than adding a third suite. |
+| Limitations | Opening hours are assumed. Booked time is not the same as time actually spent in the room. |
+| Verification | T-24 V-1: SURG-1 booked hours for last month recomputed straight from `appointment`. |
 
 ## AQ-2 Surgeon revenue yield and ranking by quarter
 
 | | |
 |---|---|
-| Question | Which surgeons generate the most billed revenue per quarter, and how much per surgical hour? |
+| Question | Which surgeon generates the most billed revenue per quarter, and how much per surgical hour? |
 | Stakeholder & decision | Practice Manager / medical director. How to split suite block time between surgeons. |
-| Measure definition | Revenue = `invoice.total_amount` of DISCHARGE invoices for COMPLETED appointments, credited to the appointment's vet. Cancellation-fee invoices excluded. Revenue per surgical hour uses only cases in SURGERY rooms. |
-| SQL logic | One CTE at appointment grain (one invoice per appointment, so no fan-out), aggregated per vet and quarter. `RANK() OVER (PARTITION BY quarter)` and `SUM() OVER (PARTITION BY quarter)` for share. |
-| Result | Four surgeons between 22 % and 27 % of quarterly revenue each; spread in revenue per surgical hour about $1,060-1,215 in 2026-Q4. |
-| Interpretation | No surgeon dominates, so block time can follow case mix rather than revenue rank. |
-| Limitations | Revenue is billed, not collected. Anesthetist work is credited to the operating surgeon. Current quarter is partial. |
-| Verification | V-3: total equals the sum of INVOICE_LINE amounts for the same invoices (different table, same total). |
+| Measure definition | Revenue = `invoice.total_gross_amount` of `TREATMENT` invoices for COMPLETED appointments that started before today, credited to `appointment.veterinarian_id`. Penalty and VOID invoices excluded. Revenue per surgical hour uses only cases in `SURGERY_SUITE` rooms. |
+| SQL logic | CTE at appointment grain (one TREATMENT invoice per appointment, enforced by A's UNIQUE key, so no fan-out), aggregated per vet and quarter. `RANK()` and `SUM() OVER (PARTITION BY quarter)` for rank and share. |
+| Result | 2026-Q3: Marcus Vance $262.6K (50.7 %, $791 per surgical hour), Olivia Bennett $255.7K (49.3 %, $760). |
+| Interpretation | The two surgeons are close, so block time can follow case mix rather than revenue rank. |
+| Limitations | Billed, not collected. Anesthesia billed on the case is credited to the operating surgeon. The current quarter is partial. |
+| Verification | T-24 V-2: total equals a plain join of `invoice` and `appointment` without CTEs. |
 
-## AQ-3 Unbilled medication (drug leakage) by month and DEA schedule
+## AQ-3 Unbilled medication (drug leakage) by month and drug schedule
 
 | | |
 |---|---|
 | Question | How much dispensed medication never reached an invoice, and is it worse for controlled substances? |
 | Stakeholder & decision | Practice Manager, pharmacy lead. Where to audit charting; whether the new discharge workflow closed the gap. Links to CH-2. |
-| Measure definition | Dispensed = DISPENSED_MEDICATION rows on appointments that already have a DISCHARGE invoice (patients still in recovery are not billable yet). Unbilled = no INVOICE_LINE references the dispensed row. Leakage % = unbilled value / dispensed value, value at the price snapshot. |
-| SQL logic | LEFT JOIN to INVOICE_LINE as an anti-join, conditional sums, `RANK()` by unbilled value within each month. |
-| Result | Controlled: 6.2 % unbilled before Sep 2026, 1.3 % after. Non-controlled: 3.0 % and 0.3 %. |
-| Interpretation | (Test data built this pattern in on purpose, to check the query detects it.) With real data, a higher rate for controlled drugs is the DEA risk named in CH-2. |
-| Limitations | Does not catch drugs that were used but never recorded at all; only recorded-but-unbilled. Physical stock counts would be needed for true shrinkage. |
-| Verification | V-4: unbilled units recomputed with NOT EXISTS (400 units both ways). |
+| Measure definition | Dispensed = `dispensed_medication` rows on appointments that already have a TREATMENT invoice (patients still in RECOVERY are not billable yet). Billed = an `invoice_line_item` of type `MEDICATION_CHARGE` on that invoice has `reference_id = dispense_id`. Leakage % = unbilled value / dispensed value, valued at `billed_unit_price`. |
+| SQL logic | LEFT JOIN to `invoice_line_item` as an anti-join, conditional sums, `RANK()` by unbilled value within each month. |
+| Result | Controlled drugs: 14.6 % of value unbilled before Sep 2026, 5.4 % after. Non-controlled: 4.4 % and 0.6 %. |
+| Interpretation | The query finds the pattern the test data was built with. On real data, a higher rate for controlled drugs is the DEA risk named in CH-2. |
+| Limitations | Finds drugs that were recorded but not billed. Drugs used but never recorded need a physical stock count. B's seed has one such row on purpose (dispense 3, Ketamine on appointment 1). |
+| Verification | T-24 V-3: unbilled value recomputed with NOT IN instead of a LEFT JOIN. |
 
 ## AQ-4 Cancellation cohorts by booking month and lead time
 
@@ -55,25 +55,25 @@ Coverage across the set: joins (all), aggregation (all), filtering (all), CTEs (
 |---|---|
 | Question | Do bookings made far in advance get cancelled more, and how much of the BR-08 late fee is collected? |
 | Stakeholder & decision | Front desk lead, Practice Manager. Reminder calls or deposits for long-lead bookings. |
-| Measure definition | Cohort = month the booking was made x lead-time bucket (<3 days, 3-13, 14+). Only appointments whose start is in the past. Late = cancelled less than 24 h before start. Fee collected = client payments on the CANCELLATION_FEE invoice. |
-| SQL logic | Payments are summed per invoice in a subquery before the join (prevents counting a fee twice when it has two payments). CASE buckets, conditional sums. |
-| Result | Cancel rate 10.7 % / 11.5 % / 9.5 % by bucket. Late share rises with lead time (29 % to 40 %). About 92 % of late fees collected. |
-| Interpretation | Long-lead bookings are not cancelled more often, but when they are, it is more often at the last minute. Reminder calls 48 h ahead target that. |
-| Limitations | No-shows are not modelled separately from late cancellations. |
-| Verification | V-6: cancellations across all cohorts = raw count of CANCELLED past appointments (1,078). |
+| Measure definition | Cohort = month the booking was made (`appointment.created_at`) x lead-time bucket (<3 days, 3-13, 14+). Elective appointments whose start is in the past. Cancelled at = the `appointment_status_audit` row with `new_status = 'CANCELLED'` (falls back to `updated_at`). Late = cancelled less than 24 h before start. Fee = `CANCELLATION_PENALTY` invoices and their payments. |
+| SQL logic | Payments summed per invoice before the join, so a fee paid in two parts is not counted twice. CASE buckets, conditional sums. |
+| Result | Cancel rate 8.1 % (<3 days), 7.4 % (3-13), 17.0 % (14+). About 35-42 % of cancellations are late. $11,625 in penalties billed, $11,100 collected (95 %). |
+| Interpretation | Bookings made two weeks or more ahead are cancelled about twice as often. A reminder call 48 hours before the appointment targets exactly that group. |
+| Limitations | No-shows are not separated from late cancellations. B's 12 seed rows all have `created_at` = load time, so lead time is only meaningful for the volume data. |
+| Verification | T-24 V-4: bookings and cancellations across all cohorts equal raw counts from `appointment`. |
 
 ## AQ-5 Accounts receivable aging and BR-01 credit holds
 
 | | |
 |---|---|
-| Question | How much client money is outstanding, how old is it, and how many clients are blocked from elective booking by BR-01? |
-| Stakeholder & decision | Practice Manager / billing. Collection calls, write-offs, review of the 30-day rule. |
-| Measure definition | Open balance per invoice = `client_portion` minus client payments. Days past due = today minus `due_date`. Buckets: current, 1-30, 31-60, 61-90, 90+. WRITTEN_OFF excluded. BR-01 hold = client has any invoice more than 30 days past due with an open balance. |
-| SQL logic | Client payments aggregated per invoice first (double-count trap), CASE bucket, `COUNT(DISTINCT)`, window total for share. Hold count is one clinic-wide figure, joined in by CROSS JOIN, because a client can sit in several buckets. |
-| Result | About $65.7K of client A/R is over 60 days; 194 clients currently on BR-01 hold. |
-| Interpretation | With this many holds BR-01 would block a large share of elective work. Either the test data is too pessimistic or the clinic needs a payment-plan exception. Check again with B's data. |
-| Limitations | Insurer share not aged here. Snapshot as of today; history of aging is not stored. |
-| Verification | V-5: total open balance recomputed with a correlated subquery per invoice (exact match). |
+| Question | How much money is outstanding, how old is it, and how many clients are blocked from elective booking by BR-01? |
+| Stakeholder & decision | Practice Manager / billing. Collection calls, sending to collections, review of the 30-day rule. |
+| Measure definition | Open balance per invoice = `total_gross_amount` minus all payments on it (client and insurer). Days past due = today minus `due_date`. Buckets: current, 1-30, 31-60, 61-90, 90+. VOID invoices excluded. BR-01 hold uses exactly the test in `sp_book_surgical_appointment` (status UNPAID / PARTIALLY_PAID / SENT_TO_COLLECTIONS and due more than 30 days ago), so the dashboard number matches what the booking procedure blocks. |
+| SQL logic | Payments aggregated per invoice first (double-count trap), CASE bucket, `COUNT(DISTINCT)`, `SUM() OVER ()` for share. The hold count is one clinic-wide number added by CROSS JOIN, because a client can sit in several buckets. |
+| Result | $145.7K open in total, $11.7K of it more than 60 days past due. 39 of 187 clients are on BR-01 hold. |
+| Interpretation | About one client in five cannot book elective surgery. Most of the overdue money sits in a few old invoices, so a short list of collection calls would release most holds. |
+| Limitations | Snapshot as of today; aging history is not stored. Insurer and client shares are aged together. |
+| Verification | T-24 V-5: total open balance recomputed with a correlated subquery per invoice. |
 
 ## AQ-6 Medication stock cover and reorder priority
 
@@ -81,35 +81,35 @@ Coverage across the set: joins (all), aggregation (all), filtering (all), CTEs (
 |---|---|
 | Question | Which drugs will run out first at the current rate of use? |
 | Stakeholder & decision | Surgical tech lead / pharmacy. What to reorder this week. Links to CH-2 (stockouts mid-surgery). |
-| Measure definition | Average daily use = units dispensed in the last 90 days / 90. Days of cover = units on hand / average daily use. Every inventory item is listed, used or not. |
-| SQL logic | LEFT JOIN from MEDICATION_INVENTORY to usage CTEs with COALESCE; second CTE finds the peak week; `ROW_NUMBER()` orders by "below reorder point" first, then days of cover. |
-| Result | 3 of 10 items at or below reorder point; Hydromorphone (Schedule II) has 3.4 days of cover. |
-| Interpretation | Reorder points alone miss items like Ketamine that are above the point but have only ~6 days of cover. Days of cover is the better trigger. |
-| Limitations | Stock on hand is decremented at discharge (P3), so drugs for patients still in recovery are not yet deducted. |
-| Verification | V-8: row count equals inventory row count (no item dropped by a join). |
+| Measure definition | Average daily use = units dispensed in the last 90 days / 90. Days of cover = `units_on_hand` / average daily use. Every inventory item is listed, used or not. |
+| SQL logic | LEFT JOIN from `medication_inventory` to usage CTEs with COALESCE; a second CTE finds the peak week; `ROW_NUMBER()` orders by "at or below `reorder_threshold`" first, then days of cover. |
+| Result | Propofol: 2 vials on hand, threshold 5, 1.5 days of cover. Isoflurane is above its threshold but has only 5.7 days of cover. |
+| Interpretation | The fixed threshold catches Propofol but misses Isoflurane. Days of cover is the better reorder trigger. |
+| Limitations | B's design takes stock off at discharge, so drugs for patients still in RECOVERY are not deducted yet. The volume data does not reduce stock for historical cases. |
+| Verification | T-24 V-6: one row per inventory item. |
 
-## AQ-7 Monthly revenue trend: billed vs collected
+## AQ-7 Monthly revenue: billed vs collected
 
 | | |
 |---|---|
 | Question | Is monthly billing growing, and is cash keeping up with it? |
 | Stakeholder & decision | Owner / Practice Manager. Cash planning; chasing insurers. |
-| Measure definition | Billed = sum of `invoice.total_amount` by issue month (all invoice types). Collected = payments by payment month. Complete months only; months with no activity show 0. |
-| SQL logic | Recursive month calendar, billed and collected each aggregated in their own CTE and LEFT JOINed (no fan-out). `LAG()` for month-over-month %, `AVG() OVER (ROWS 2 PRECEDING)` for a 3-month moving average. |
-| Result | Billed about $360K-435K per month; 3-month average rising from ~$390K to ~$425K over 2026. |
-| Interpretation | Collections trail billing by roughly one month, consistent with 30-day terms. |
-| Limitations | Cash basis vs billing basis mixed in one chart on purpose; the gap is not bad debt by itself. |
-| Verification | V-1 and V-2: totals equal raw INVOICE and PAYMENT_TRANSACTION sums. Trap demo in 31: joining invoice lines and payments inflates collected from $5.5M to $24.1M. |
+| Measure definition | Billed = `total_gross_amount` by issue month (non-VOID), split into `insurance_claim_amount` and `client_copay_amount`. Collected = `amount_paid` by payment month; insurer = `payment_method = 'INSURANCE_DIRECT_DEPOSIT'`. Includes the running month (month-to-date). |
+| SQL logic | Recursive month calendar; billed and collected each aggregated in their own CTE and LEFT JOINed (no fan-out). `LAG()` for month-over-month %, `AVG() OVER (ROWS 2 PRECEDING)` for a 3-month moving average. |
+| Result | $149K to $194K billed per month (Oct 2025 to Nov 2026). Collections average 96 % of the same month's billing. |
+| Interpretation | Cash follows billing with a short lag that fits 30-day terms and insurer payment times. |
+| Limitations | Billing and cash basis are shown together on purpose; the gap is not bad debt by itself. |
+| Verification | T-24 V-7: totals equal raw sums of `invoice` and `payment_transaction`. T-25: a new discharge invoice raises month-to-date billed by exactly its amount. |
 
-## AQ-8 Surgical suite turnaround gaps
+## AQ-8 Surgery suite turnaround gaps
 
 | | |
 |---|---|
 | Question | How often is a suite turned over in less than 30 minutes, and how much time sits idle between cases? |
-| Stakeholder & decision | OR coordinator. Enforce a minimum sterilisation buffer in booking; fill long gaps. Links to CH-1. |
-| Measure definition | Gap = next case start minus this case end, same suite, same day, non-cancelled. Tight = under 30 minutes (assumed minimum to clean and sterilise). Idle = over 90 minutes; idle hours count only the time beyond 90 minutes. |
+| Stakeholder & decision | OR coordinator. Enforce a minimum cleaning buffer at booking; fill long gaps. Links to CH-1. |
+| Measure definition | Gap = next case start minus this case end, same suite, same day, cases not cancelled. Tight = under 30 minutes (assumed minimum to clean and sterilise). Idle = over 90 minutes; idle hours count only the time beyond 90 minutes. |
 | SQL logic | `LEAD()` over each suite-day ordered by start time, then monthly aggregation with conditional sums. |
-| Result | 15 % (SUITE-1) and 18 % (SUITE-2) of turnovers are tight; 59 h and 80 h idle beyond 90 minutes over the period. |
-| Interpretation | Tight turnovers and long idle gaps happen in the same suites, so better sequencing could remove most tight slots without losing cases. A possible new rule: BR-16 minimum 30-minute buffer between suite bookings. |
-| Limitations | Uses scheduled, not actual, times. The 30-minute threshold is an assumption. |
-| Verification | Hand-check one suite-day: list its cases ordered by start and compute gaps manually (do this for one day in the report). |
+| Result | 30.7 % (SURG-1) and 28.8 % (SURG-2) of turnovers are tight; 30 h and 35 h idle beyond 90 minutes over the period. |
+| Interpretation | Tight turnovers and long idle gaps happen in the same suites, so better sequencing could remove most tight slots without losing cases. Possible new rule: a minimum 30-minute buffer between suite bookings. |
+| Limitations | Scheduled, not actual, times. The 30-minute threshold is an assumption. |
+| Verification | T-24 V-8: turnovers = past suite cases minus the number of suite-days. |

@@ -3,13 +3,14 @@ ClinicOps Operations Dashboard - Paws & Palms Specialty Vet & Surgical Hospital
 Owner: Person C (Analytics & QA).  Audience: Practice Manager.
 
 Reads ONLY the eight analytical views (vw_aq1 .. vw_aq8) as the restricted
-dashboard_user (analyst_role). Credentials come from .env, never from code.
+analyst_user (analyst_role from 04_security.sql). Credentials come from .env,
+never from code.
 
 Two modes
   python dashboard.py                 -> writes dashboard.html once (submission export)
   python dashboard.py --serve         -> http://localhost:8050, re-queries the DB on
                                          every page load (live demo: change data, press F5)
-Filters (both modes): --months 6|12  --room-type SURGERY|EXAM|ALL
+Filters (both modes): --months 6|12  --room-type SURGERY_SUITE|EXAM_ROOM|ALL
   In --serve mode the same filters are a form at the top of the page.
 
 If the class template is required, keep the SQL in QUERIES and the figure
@@ -52,7 +53,7 @@ QUERIES = {
 def connect():
     kw = dict(host=os.environ["DB_HOST"], port=int(os.getenv("DB_PORT", "3306")),
               user=os.environ["DB_USER"], password=os.environ["DB_PASSWORD"],
-              database=os.getenv("DB_NAME", "clinicops"), connect_timeout=10)
+              database=os.getenv("DB_NAME", "clinicops_db"), connect_timeout=10)
     if os.getenv("DB_SSL_CA"):                       # RDS: point to global-bundle.pem
         kw["ssl"] = {"ca": os.environ["DB_SSL_CA"]}
     if os.getenv("DB_SOCKET"):                       # local testing only
@@ -99,25 +100,28 @@ def money(x):
 
 def build(data, months, room_type):
     aq1, aq2, aq3, aq4, aq5, aq6, aq7, aq8 = (data[f"aq{i}"] for i in range(1, 9))
-    month_list = sorted(aq7["month"].unique())[-months:]
+    this_m = datetime.now().strftime("%Y-%m")             # AQ-7 includes the running month
+    month_list = sorted(m for m in aq7["month"].unique() if m < this_m)[-months:]
     last_m = month_list[-1]
 
     # ---------------- KPI tiles (most important first) ----------------
     r7 = aq7.set_index("month")
     billed_last = float(r7.loc[last_m, "billed"])
     mom = r7.loc[last_m, "billed_mom_pct"]
-    util_last = aq1[(aq1.month == last_m) & (aq1.room_type == "SURGERY")]
+    util_last = aq1[(aq1.month == last_m) & (aq1.room_type == "SURGERY_SUITE")]
     suite_util = 100 * util_last.booked_hours.sum() / max(util_last.available_hours.sum(), 1)
     ar60 = float(aq5[aq5.aging_bucket.str[0].isin(["3", "4"])].open_balance.sum())
     holds = int(aq5.clinic_clients_on_br01_hold.max()) if len(aq5) else 0
-    low_stock = int(aq6.below_reorder_point.sum())
+    low_stock = int(aq6.below_reorder_threshold.sum())
     ctrl = aq3[(aq3.control_class == "Controlled") & (aq3.month.isin(month_list[-3:]))]
     unbilled_ctrl = float(ctrl.value_unbilled.sum())
+    mtd = float(r7.loc[this_m, "billed"]) if this_m in r7.index else 0.0
     tiles = [
         (f"Billed revenue, {last_m}", money(billed_last),
          f"{mom:+.1f}% vs previous month" if pd.notna(mom) else "", "AQ-7", False),
+        (f"Billed month-to-date, {this_m}", money(mtd), "updates on every page load", "AQ-7", False),
         (f"Surgical suite utilization, {last_m}", f"{suite_util:.0f}%", "booked h / 12 h per suite-day", "AQ-1", False),
-        ("Client A/R over 60 days", money(ar60), "client share, open today", "AQ-5", ar60 > 0),
+        ("Client A/R over 60 days", money(ar60), "all payers, open today", "AQ-5", ar60 > 0),
         ("Clients on BR-01 credit hold", f"{holds}", "invoice >30 days past due", "AQ-5", holds > 0),
         ("Drugs at/below reorder point", f"{low_stock}", "of {} tracked items".format(len(aq6)), "AQ-6", low_stock > 0),
         ("Unbilled controlled drugs, last 3 mo", money(unbilled_ctrl), "dispensed, not on invoice", "AQ-3", unbilled_ctrl > 0),
@@ -140,7 +144,7 @@ def build(data, months, room_type):
     d1 = aq1[aq1.month.isin(month_list)]
     if room_type != "ALL":
         d1 = d1[d1.room_type == room_type]
-    piv = d1.pivot(index="room_code", columns="month", values="utilization_pct").sort_index(ascending=False)
+    piv = d1.pivot(index="room_number", columns="month", values="utilization_pct").sort_index(ascending=False)
     f = go.Figure(go.Heatmap(z=piv.values, x=piv.columns, y=piv.index, colorscale=[[0, "#eef4fc"], [1, "#0f4a8a"]],
                              zmin=0, zmax=100, colorbar=dict(title="%"), xgap=2, ygap=2,
                              hovertemplate="%{y} %{x}: %{z:.1f}%<extra></extra>"))
@@ -156,7 +160,7 @@ def build(data, months, room_type):
                   customdata=g[["revenue_rank", "revenue_per_surgical_hour"]],
                   hovertemplate=name + ": $%{y:,.0f} (rank %{customdata[0]}, $%{customdata[1]:,.0f}/surgical h)<extra></extra>")
     f.update_layout(barmode="group", bargap=0.25, bargroupgap=0.05)
-    figs.append(("AQ-2", style(f, "Revenue by surgeon and quarter (USD, discharge invoices)", "USD"),
+    figs.append(("AQ-2", style(f, "Revenue by surgeon and quarter (USD, treatment invoices)", "USD"),
                  "Current quarter is partial. Hover shows rank and revenue per surgical hour."))
 
     # AQ-3 leakage % controlled vs non-controlled
@@ -187,13 +191,13 @@ def build(data, months, room_type):
         f.add_bar(x=g.aging_bucket.str[2:], y=g.open_balance, name=ct.title(), marker_color=S[i],
                   marker_line=dict(color="white", width=2))
     f.update_layout(barmode="stack", hovermode="closest")
-    figs.append(("AQ-5", style(f, "Open client balance by days past due (USD, today)", "USD"),
-                 "Client share only; insurer share tracked separately."))
+    figs.append(("AQ-5", style(f, "Open receivables by days past due (USD, today)", "USD"),
+                 "Invoice total minus all payments (client and insurer). Over 30 days past due blocks electives (BR-01)."))
 
     # AQ-8 tight turnaround %
     d8 = aq8[aq8.month.isin(month_list)]
     f = go.Figure()
-    for i, (room, g) in enumerate(sorted(d8.groupby("room_code"))):
+    for i, (room, g) in enumerate(sorted(d8.groupby("room_number"))):
         f.add_scatter(x=g.month, y=g.tight_pct, name=room, mode="lines+markers",
                       line=dict(color=S[i], width=2), marker=dict(size=8))
     figs.append(("AQ-8", style(f, "Suite turnovers under 30 min (% of turnovers)", "%"),
@@ -201,13 +205,13 @@ def build(data, months, room_type):
 
     # AQ-6 table
     rows = "".join(
-        f"<tr class='{'crit' if r.below_reorder_point else ''}'><td>{r.reorder_priority}</td>"
-        f"<td>{html.escape(r.trade_name)}</td><td>{r.dea_schedule}</td><td>{r.units_on_hand:g}</td>"
-        f"<td>{r.reorder_point:g}</td><td>{r.avg_daily_use:.2f}</td>"
+        f"<tr class='{'crit' if r.below_reorder_threshold else ''}'><td>{r.reorder_priority}</td>"
+        f"<td>{html.escape(r.trade_name)}</td><td>{r.drug_schedule}</td><td>{r.units_on_hand:g}</td>"
+        f"<td>{r.reorder_threshold:g}</td><td>{r.avg_daily_use:.2f}</td>"
         f"<td>{'' if pd.isna(r.days_of_cover) else f'{r.days_of_cover:.1f}'}</td>"
-        f"<td>{'&#9888; Reorder' if r.below_reorder_point else 'OK'}</td></tr>"
+        f"<td>{'&#9888; Reorder' if r.below_reorder_threshold else 'OK'}</td></tr>"
         for r in aq6.itertuples())
-    table = ("<table><thead><tr><th>#</th><th>Medication</th><th>DEA</th><th>On hand</th><th>Reorder pt</th>"
+    table = ("<table><thead><tr><th>#</th><th>Medication</th><th>Schedule</th><th>On hand</th><th>Reorder at</th>"
              "<th>Avg use/day (90 d)</th><th>Days of cover</th><th>Status</th></tr></thead>"
              f"<tbody>{rows}</tbody></table>")
     return tiles, figs, table
@@ -224,7 +228,7 @@ header{{background:#1d3557;color:#fff;padding:18px 24px}}
 header h1{{margin:0;font-size:22px}} header p{{margin:4px 0 0;color:#cfd8e3;font-size:13px}}
 main{{padding:16px 24px;max-width:1400px;margin:auto}}
 .filters{{display:flex;gap:12px;align-items:center;margin-bottom:14px;font-size:14px}}
-.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:16px}}
+.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px;margin-bottom:16px}}
 .kpi{{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px}}
 .kpi .l{{font-size:12px;color:var(--text2)}} .kpi .v{{font-size:28px;font-weight:600;margin:4px 0}}
 .kpi .s{{font-size:12px;color:var(--text2)}} .kpi.alert .v{{color:var(--crit)}}
@@ -247,7 +251,7 @@ Refreshed {now} (DB time)</p></header>
 <div class="card"><h3 style="font-size:15px;margin:12px 6px">Medication stock cover and reorder priority
 <span class="tag">AQ-6</span></h3>{table}<p class="note">Avg use from the last 90 days. Red = at or below reorder point.</p></div>
 </div></main>
-<footer>Data source: AWS RDS MySQL, database <b>clinicops</b>, read through views vw_aq1..vw_aq8
+<footer>Data source: AWS RDS MySQL, database <b>clinicops_db</b>, read through views vw_aq1..vw_aq8
 as <b>{user}</b> (read-only analyst role). All records are synthetic test data; patterns shown
 are not facts about a real hospital.</footer>
 <script>window.addEventListener('load',()=>document.querySelectorAll('.js-plotly-plot').forEach(d=>Plotly.Plots.resize(d)));</script>
@@ -257,7 +261,7 @@ are not facts about a real hospital.</footer>
 def render(months=12, room_type="ALL", serve=False):
     data, user, db_now = load()
     tiles, figs, table = build(data, months, room_type)
-    last_m = sorted(data["aq7"]["month"].unique())[-1]
+    last_m = sorted(m for m in data["aq7"]["month"].unique() if m < datetime.now().strftime("%Y-%m"))[-1]
     tiles_html = "".join(
         f"<div class='kpi{' alert' if alert else ''}'><span class='tag'>{tag}</span><div class='l'>{html.escape(l)}</div>"
         f"<div class='v'>{v}</div><div class='s'>{html.escape(s)}</div></div>" for l, v, s, tag, alert in tiles)
@@ -271,7 +275,7 @@ def render(months=12, room_type="ALL", serve=False):
         filters = ("<form class='filters'>Period (months): <select name='months' onchange='this.form.submit()'>"
                    + "".join(opt(m, months) for m in (3, 6, 12)) + "</select> Rooms: "
                    "<select name='room_type' onchange='this.form.submit()'>"
-                   + "".join(opt(r, room_type) for r in ("ALL", "SURGERY", "EXAM")) + "</select></form>")
+                   + "".join(opt(r, room_type) for r in ("ALL", "SURGERY_SUITE", "EXAM_ROOM")) + "</select></form>")
     # plotly.js is embedded so the exported file works offline (no CDN at the defense)
     return PAGE.format(plotlyjs=get_plotlyjs(), months=months, last_m=last_m, room_type=room_type, now=db_now, filters=filters,
                        tiles=tiles_html, charts=charts, table=table, user=html.escape(str(user)))
@@ -285,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             months = int(q.get("months", ["12"])[0]); room = q.get("room_type", ["ALL"])[0]
             body = render(months if months in (3, 6, 12) else 12,
-                          room if room in ("ALL", "SURGERY", "EXAM") else "ALL", serve=True).encode()
+                          room if room in ("ALL", "SURGERY_SUITE", "EXAM_ROOM") else "ALL", serve=True).encode()
             self.send_response(200)
         except Exception as e:  # show DB errors instead of a blank page
             body = f"<pre>Dashboard error: {html.escape(str(e))}</pre>".encode(); self.send_response(500)
@@ -297,7 +301,7 @@ if __name__ == "__main__":
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--port", type=int, default=8050)
     ap.add_argument("--months", type=int, default=12, choices=[3, 6, 12])
-    ap.add_argument("--room-type", default="ALL", choices=["ALL", "SURGERY", "EXAM"])
+    ap.add_argument("--room-type", default="ALL", choices=["ALL", "SURGERY_SUITE", "EXAM_ROOM"])
     ap.add_argument("--out", default="dashboard.html")
     a = ap.parse_args()
     if a.serve:
