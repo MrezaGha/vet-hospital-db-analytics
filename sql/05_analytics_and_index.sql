@@ -1,34 +1,11 @@
--- ============================================================================
--- MIS 686: ClinicOps Enterprise Database Solution
--- Script: 05_analytics_and_index.sql
--- Owner: Person C (Analytics & QA Lead)   Verifier: Person A
--- Target: MySQL 8.0+ / AWS RDS (CTEs and window functions need 8.0)
--- Run after: 01_schema (A), 02_seed_data (B) [+ optional 02b_seed_volume],
---            03_procedures_triggers (B), 04_security (A).
---
--- Part 1  Additional index idx_appt_room_start with EXPLAIN before/after
--- Part 2  Eight analytical questions AQ-1 .. AQ-8, each saved as a view
--- Part 3  SELECT grants on the eight views for analyst_role (dashboard)
--- Part 4  Run the eight queries
--- Documentation: docs/analytical_questions.md, docs/index_analysis.md
--- ============================================================================
+-- 05_analytics_and_index.sql
+-- ClinicOps (MIS 686) - Person C
+-- Additional index with EXPLAIN before/after, analytical queries AQ-1 to AQ-8
+-- as views, and SELECT grants for the dashboard role.
+-- Run after 01-04. Run Part 1 once on a fresh database.
 USE clinicops_db;
 
--- ============================================================================
 -- PART 1. ADDITIONAL INDEX
--- Target: the BR-02 room-overlap check that runs on every booking
--- (trg_appointment_before_insert_guard, sp_book_surgical_appointment)
--- and the front desk's "what is booked in this suite today" lookup.
--- Both filter ONE room (equality) and a short time window (range), so
--- room_id goes first and scheduled_start second.
---
--- The overlap test needs a lower bound to use the range:
---   scheduled_start <  :end
---   AND scheduled_start >  :start - INTERVAL 1 DAY   -- safe: no booking lasts 24 h
---   AND scheduled_end   >  :start
--- Run this part ONCE on a fresh database: the "before" plan is only
--- meaningful while the index does not exist yet.
--- ============================================================================
 
 -- Step 1. Before: only A's single-column FK index on room_id exists.
 SHOW INDEX FROM appointment;
@@ -54,8 +31,7 @@ EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 ANALYZE TABLE appointment;
 
--- Step 3. After: same query. Expect type=range, key=idx_appt_room_start,
--- a handful of rows instead of a full scan.
+-- Step 3. After: same query, now a range scan on idx_appt_room_start.
 SHOW INDEX FROM appointment;
 
 EXPLAIN
@@ -67,8 +43,7 @@ WHERE room_id = 1
   AND scheduled_start >  '2026-03-10 10:00:00' - INTERVAL 1 DAY
   AND scheduled_end   >  '2026-03-10 10:00:00';
 
--- Step 4. Why the lower bound matters: without it the range is open
--- to the left and MySQL reads every earlier booking of the room.
+-- Step 4. Same check without the lower bound reads many more rows.
 EXPLAIN
 SELECT COUNT(*) AS clashes
 FROM appointment
@@ -77,7 +52,7 @@ WHERE room_id = 1
   AND scheduled_start <  '2026-03-10 12:00:00'
   AND scheduled_end   >  '2026-03-10 10:00:00';
 
--- Step 5. Actual rows read (MySQL 8 syntax; on MariaDB use ANALYZE SELECT ...).
+-- Step 5. Actual rows read.
 EXPLAIN ANALYZE
 SELECT COUNT(*) AS clashes
 FROM appointment
@@ -87,25 +62,9 @@ WHERE room_id = 1
   AND scheduled_start >  '2026-03-10 10:00:00' - INTERVAL 1 DAY
   AND scheduled_end   >  '2026-03-10 10:00:00';
 
+-- PART 2. ANALYTICAL QUESTIONS
 
--- ============================================================================
--- PART 2. EIGHT ANALYTICAL QUESTIONS (one view each)
--- Views run with DEFINER rights. analyst_role gets SELECT on them in Part 3,
--- and none of them returns client names, emails, phones or licence numbers.
--- ============================================================================
-
--- ----------------------------------------------------------------------------
--- AQ-1  Room utilization by month (CH-1)
--- Stakeholder: Practice Manager. Decision: add suite hours or staff, or move
---              exam work out of rooms that sit idle.
--- Utilization = booked hours / available hours per room and month.
---   Available: SURGERY_SUITE 08:00-20:00 daily (12 h); EXAM_ROOM 09:00-18:00
---   Mon-Sat (9 h). Recovery ward and triage bay are excluded.
---   Booked: appointments that are not CANCELLED, by start date.
---   Window: the 12 complete calendar months before the current month.
--- Technique: recursive CTE calendar CROSS JOIN rooms, LEFT JOIN bookings
---   (pre-aggregated per room and day) so idle days count as 0.
--- ----------------------------------------------------------------------------
+-- AQ-1 Room utilization by month (CH-1)
 CREATE OR REPLACE VIEW vw_aq1_room_utilization AS
 WITH RECURSIVE cal AS (
     SELECT CAST(DATE_FORMAT(CURRENT_DATE - INTERVAL 12 MONTH, '%Y-%m-01') AS DATE) AS d
@@ -144,19 +103,7 @@ FROM capacity cap
 LEFT JOIN booked b ON b.room_id = cap.room_id AND b.d = cap.d
 GROUP BY DATE_FORMAT(cap.d, '%Y-%m'), cap.room_number, cap.room_type;
 
-
--- ----------------------------------------------------------------------------
--- AQ-2  Surgeon revenue yield and ranking by quarter
--- Stakeholder: Practice Manager / Medical Director. Decision: how to split
---              block time in the two surgery suites.
--- Revenue = total_gross_amount of TREATMENT invoices of COMPLETED
---   appointments, credited to the appointment's veterinarian. Penalty
---   invoices are not clinical work and are excluded. Only cases that started
---   before today count (test fixtures in 06 are booked in 2031+).
--- Surgical hours = scheduled duration of those cases in SURGERY_SUITE rooms.
--- Technique: CTE at appointment grain (one invoice per appointment and type,
---   so joins cannot fan out), RANK() and SUM() OVER (PARTITION BY quarter).
--- ----------------------------------------------------------------------------
+-- AQ-2 Surgeon revenue and ranking by quarter
 CREATE OR REPLACE VIEW vw_aq2_surgeon_revenue AS
 WITH appt_rev AS (
     SELECT a.appointment_id, a.veterinarian_id, r.room_type,
@@ -169,7 +116,7 @@ WITH appt_rev AS (
                         AND i.invoice_type = 'TREATMENT'
                         AND i.status <> 'VOID'
     WHERE a.status = 'COMPLETED'
-      AND a.scheduled_start < CURRENT_DATE      -- excludes QA fixtures booked in 2031+
+      AND a.scheduled_start < CURRENT_DATE
 ),
 per_vet AS (
     SELECT quarter, veterinarian_id,
@@ -193,18 +140,7 @@ SELECT p.quarter,
 FROM per_vet p
 JOIN staff_member s ON s.staff_id = p.veterinarian_id;
 
-
--- ----------------------------------------------------------------------------
--- AQ-3  Unbilled medication (drug leakage) by month and drug schedule (CH-2)
--- Stakeholder: Practice Manager, pharmacy lead. Decision: where to audit
---              charting; did go-live close the paper-chart gap?
--- Dispensed = dispensed_medication rows on appointments that already have a
---   TREATMENT invoice (patients still in RECOVERY are not billable yet).
--- Billed = an invoice_line_item of type MEDICATION_CHARGE on that invoice
---   points to the dispense_id (reference_id).
--- Leakage % = unbilled value / dispensed value (quantity x billed_unit_price).
--- Technique: LEFT JOIN anti-match, conditional aggregation, RANK() per month.
--- ----------------------------------------------------------------------------
+-- AQ-3 Dispensed but unbilled medication by month and drug schedule (CH-2)
 CREATE OR REPLACE VIEW vw_aq3_unbilled_medication AS
 WITH dispensed AS (
     SELECT dm.dispense_id, dm.medication_id,
@@ -240,19 +176,7 @@ SELECT month, trade_name, drug_schedule,
        RANK() OVER (PARTITION BY month ORDER BY value_unbilled DESC) AS leakage_rank_in_month
 FROM agg;
 
-
--- ----------------------------------------------------------------------------
--- AQ-4  Cancellation cohorts by booking month and lead time (BR-08)
--- Stakeholder: Front desk lead, Practice Manager. Decision: deposits or
---              reminder calls for long-lead bookings.
--- Cohort = month the booking was made (appointment.created_at) x lead-time
---   bucket. Only appointments whose start is in the past (outcome known).
--- Cancelled at = the audit row with new_status = 'CANCELLED'
---   (falls back to appointment.updated_at if no audit row exists).
--- Late = cancelled less than 24 h before scheduled_start.
--- Penalty billed / collected = CANCELLATION_PENALTY invoices and their
---   payments (payments pre-aggregated so they are not double counted).
--- ----------------------------------------------------------------------------
+-- AQ-4 Cancellation cohorts by booking month and lead time (BR-08)
 CREATE OR REPLACE VIEW vw_aq4_cancellation_cohorts AS
 WITH cancel_time AS (
     SELECT appointment_id, MIN(changed_at) AS cancelled_at
@@ -301,22 +225,7 @@ FROM base b
 LEFT JOIN penalty pn ON pn.appointment_id = b.appointment_id
 GROUP BY b.booking_month, b.lead_time_bucket;
 
-
--- ----------------------------------------------------------------------------
--- AQ-5  Accounts receivable aging and BR-01 credit holds
--- Stakeholder: Practice Manager / billing. Decision: who to call, what to
---              send to collections, how many clients cannot book electives.
--- Open balance per invoice = total_gross_amount - all payments on it
---   (insurer deposits included). VOID invoices are excluded.
--- Days past due = CURRENT_DATE - due_date; buckets Current, 1-30, 31-60,
---   61-90, 90+.
--- BR-01 hold: the SAME test sp_book_surgical_appointment uses (status in
---   UNPAID / PARTIALLY_PAID / SENT_TO_COLLECTIONS and due_date more than
---   30 days ago), so the dashboard number equals what the booking SP blocks.
--- Technique: payments pre-aggregated per invoice (double-count trap), CASE
---   buckets, COUNT(DISTINCT), SUM() OVER () for share. The hold count is one
---   clinic-wide figure repeated on each row and must not be summed.
--- ----------------------------------------------------------------------------
+-- AQ-5 Accounts receivable aging and BR-01 credit holds
 CREATE OR REPLACE VIEW vw_aq5_ar_aging AS
 WITH paid AS (
     SELECT invoice_id, SUM(amount_paid) AS paid
@@ -360,17 +269,7 @@ FROM bucketed b
 CROSS JOIN holds h
 GROUP BY b.aging_bucket, b.client_type;
 
-
--- ----------------------------------------------------------------------------
--- AQ-6  Medication stock cover and reorder priority (CH-2)
--- Stakeholder: Pharmacy / surgical tech lead. Decision: what to reorder this
---              week so no case runs out mid-surgery.
--- Avg daily use = units dispensed in the last 90 days / 90. Every drug is
---   listed, also ones not used (LEFT JOIN + COALESCE).
--- Days of cover = units_on_hand / avg daily use.
--- Technique: LEFT JOIN from full inventory, peak week via second CTE,
---   ROW_NUMBER() for the reorder priority.
--- ----------------------------------------------------------------------------
+-- AQ-6 Medication stock cover and reorder priority (CH-2)
 CREATE OR REPLACE VIEW vw_aq6_stock_cover AS
 WITH use90 AS (
     SELECT medication_id, SUM(quantity_administered) AS units_90d
@@ -405,20 +304,7 @@ FROM medication_inventory m
 LEFT JOIN use90 u ON u.medication_id = m.medication_id
 LEFT JOIN peak pk ON pk.medication_id = m.medication_id;
 
-
--- ----------------------------------------------------------------------------
--- AQ-7  Monthly revenue: billed vs collected, insurer vs client
--- Stakeholder: Owner / Practice Manager. Decision: cash planning; are
---              insurer payments slowing down?
--- Billed = SUM(total_gross_amount) by issue month (all non-VOID invoices),
---   split into insurance_claim_amount and client_copay_amount.
--- Collected = SUM(amount_paid) by payment month (cash basis); insurer =
---   payment_method 'INSURANCE_DIRECT_DEPOSIT'.
--- Every month appears, also with zero activity.
--- Technique: recursive month calendar, separate CTEs for billed and
---   collected (no join fan-out), LAG() for month-over-month change,
---   AVG() OVER (ROWS 2 PRECEDING) for a 3-month moving average.
--- ----------------------------------------------------------------------------
+-- AQ-7 Monthly revenue: billed vs collected, insurer vs client
 CREATE OR REPLACE VIEW vw_aq7_revenue_trend AS
 WITH RECURSIVE months AS (
     SELECT CAST(DATE_FORMAT((SELECT MIN(issue_date) FROM invoice), '%Y-%m-01') AS DATE) AS m
@@ -457,17 +343,7 @@ LEFT JOIN billed b    ON b.m = mo.m
 LEFT JOIN collected c ON c.m = mo.m
 WINDOW w AS (ORDER BY mo.m);
 
-
--- ----------------------------------------------------------------------------
--- AQ-8  Surgery suite turnaround gaps (CH-1)
--- Stakeholder: OR coordinator / surgical tech lead. Decision: enforce a
---              minimum cleaning buffer, or fill long idle gaps.
--- Gap = next case start - this case end, same suite, same day, cases that
---   were not cancelled. Tight = under 30 min (assumed minimum to clean and
---   re-sterilise a suite). Idle = over 90 min.
--- Technique: LEAD() OVER (PARTITION BY room, day ORDER BY start), then a
---   monthly aggregation.
--- ----------------------------------------------------------------------------
+-- AQ-8 Surgery suite turnaround gaps (CH-1)
 CREATE OR REPLACE VIEW vw_aq8_suite_turnaround AS
 WITH cases AS (
     SELECT a.room_id, r.room_number, a.scheduled_start, a.scheduled_end,
@@ -496,13 +372,7 @@ SELECT month, room_number,
 FROM gaps
 GROUP BY month, room_number;
 
-
--- ============================================================================
--- PART 3. DASHBOARD ACCESS
--- 04_security.sql (A) already gives analyst_role column-limited SELECT.
--- The dashboard only reads these eight views; grant them here because the
--- views do not exist yet when 04 runs.
--- ============================================================================
+-- PART 3. GRANTS FOR THE DASHBOARD (views are created after 04 runs)
 GRANT SELECT ON clinicops_db.vw_aq1_room_utilization     TO 'analyst_role';
 GRANT SELECT ON clinicops_db.vw_aq2_surgeon_revenue      TO 'analyst_role';
 GRANT SELECT ON clinicops_db.vw_aq3_unbilled_medication  TO 'analyst_role';
@@ -512,10 +382,7 @@ GRANT SELECT ON clinicops_db.vw_aq6_stock_cover          TO 'analyst_role';
 GRANT SELECT ON clinicops_db.vw_aq7_revenue_trend        TO 'analyst_role';
 GRANT SELECT ON clinicops_db.vw_aq8_suite_turnaround     TO 'analyst_role';
 
-
--- ============================================================================
--- PART 4. RUN THE EIGHT QUERIES
--- ============================================================================
+-- PART 4. QUERIES
 -- AQ-1: last 3 months, busiest rooms first
 SELECT * FROM vw_aq1_room_utilization
 WHERE month >= DATE_FORMAT(CURRENT_DATE - INTERVAL 3 MONTH, '%Y-%m')

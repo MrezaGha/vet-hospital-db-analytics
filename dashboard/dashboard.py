@@ -1,20 +1,10 @@
 """
-ClinicOps Operations Dashboard - Paws & Palms Specialty Vet & Surgical Hospital
-Owner: Person C (Analytics & QA).  Audience: Practice Manager.
+ClinicOps dashboard (MIS 686, Person C).
+Reads the vw_aq1..vw_aq8 views as analyst_user. Connection settings come from .env.
 
-Reads ONLY the eight analytical views (vw_aq1 .. vw_aq8) as the restricted
-analyst_user (analyst_role from 04_security.sql). Credentials come from .env,
-never from code.
-
-Two modes
-  python dashboard.py                 -> writes dashboard.html once (submission export)
-  python dashboard.py --serve         -> http://localhost:8050, re-queries the DB on
-                                         every page load (live demo: change data, press F5)
-Filters (both modes): --months 6|12  --room-type SURGERY_SUITE|EXAM_ROOM|ALL
-  In --serve mode the same filters are a form at the top of the page.
-
-If the class template is required, keep the SQL in QUERIES and the figure
-builders below; only the rendering shell changes.
+  python dashboard.py            writes dashboard.html
+  python dashboard.py --serve    http://localhost:8050, reloads data on every page load
+  options: --months 3|6|12  --room-type ALL|SURGERY_SUITE|EXAM_ROOM
 """
 import argparse
 import html
@@ -31,7 +21,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Reference categorical palette (fixed order, never cycled) + status colours
+# chart colours
 S = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 CRITICAL = "#d03b3b"
 GRID = "#e6e6e6"
@@ -54,9 +44,9 @@ def connect():
     kw = dict(host=os.environ["DB_HOST"], port=int(os.getenv("DB_PORT", "3306")),
               user=os.environ["DB_USER"], password=os.environ["DB_PASSWORD"],
               database=os.getenv("DB_NAME", "clinicops_db"), connect_timeout=10)
-    if os.getenv("DB_SSL_CA"):                       # RDS: point to global-bundle.pem
+    if os.getenv("DB_SSL_CA"):
         kw["ssl"] = {"ca": os.environ["DB_SSL_CA"]}
-    if os.getenv("DB_SOCKET"):                       # local testing only
+    if os.getenv("DB_SOCKET"):
         kw.pop("host"); kw["unix_socket"] = os.environ["DB_SOCKET"]
     return pymysql.connect(**kw)
 
@@ -69,7 +59,7 @@ def load():
                 cur.execute(sql)
                 cols = [c[0] for c in cur.description]
                 df = pd.DataFrame(cur.fetchall(), columns=cols)
-            for c in df.columns:                      # DECIMAL -> float
+            for c in df.columns:
                 if df[c].dtype == object:
                     try:
                         df[c] = pd.to_numeric(df[c])
@@ -100,11 +90,11 @@ def money(x):
 
 def build(data, months, room_type):
     aq1, aq2, aq3, aq4, aq5, aq6, aq7, aq8 = (data[f"aq{i}"] for i in range(1, 9))
-    this_m = datetime.now().strftime("%Y-%m")             # AQ-7 includes the running month
+    this_m = datetime.now().strftime("%Y-%m")
     month_list = sorted(m for m in aq7["month"].unique() if m < this_m)[-months:]
     last_m = month_list[-1]
 
-    # ---------------- KPI tiles (most important first) ----------------
+    # KPI tiles
     r7 = aq7.set_index("month")
     billed_last = float(r7.loc[last_m, "billed"])
     mom = r7.loc[last_m, "billed_mom_pct"]
@@ -128,7 +118,7 @@ def build(data, months, room_type):
     ]
 
     figs = []
-    # AQ-7 revenue trend (one axis: USD)
+    # AQ-7
     d7 = aq7[aq7.month.isin(month_list)]
     f = go.Figure()
     f.add_scatter(x=d7.month, y=d7.billed, name="Billed", mode="lines+markers",
@@ -140,7 +130,7 @@ def build(data, months, room_type):
     figs.append(("AQ-7", style(f, "Monthly revenue: billed vs collected (USD)", "USD"),
                  "Gap between the lines = cash still owed by clients and insurers."))
 
-    # AQ-1 utilization heatmap (sequential, one hue)
+    # AQ-1
     d1 = aq1[aq1.month.isin(month_list)]
     if room_type != "ALL":
         d1 = d1[d1.room_type == room_type]
@@ -151,7 +141,7 @@ def build(data, months, room_type):
     figs.append(("AQ-1", style(f, "Room utilization by month (% of available hours)", ""),
                  "Suites: 08:00-20:00 daily. Exam rooms: 09:00-18:00 Mon-Sat. Cancelled bookings excluded."))
 
-    # AQ-2 surgeon revenue by quarter
+    # AQ-2
     q_keep = sorted(aq2.quarter.unique())[-max(2, months // 3):]
     d2 = aq2[aq2.quarter.isin(q_keep)]
     f = go.Figure()
@@ -163,7 +153,7 @@ def build(data, months, room_type):
     figs.append(("AQ-2", style(f, "Revenue by surgeon and quarter (USD, treatment invoices)", "USD"),
                  "Current quarter is partial. Hover shows rank and revenue per surgical hour."))
 
-    # AQ-3 leakage % controlled vs non-controlled
+    # AQ-3
     d3 = aq3[aq3.month.isin(month_list)].groupby(["month", "control_class"], as_index=False)[
         ["value_dispensed", "value_unbilled"]].sum()
     d3["leak"] = 100 * d3.value_unbilled / d3.value_dispensed
@@ -175,7 +165,7 @@ def build(data, months, room_type):
     figs.append(("AQ-3", style(f, "Unbilled medication value (% of dispensed value)", "%"),
                  "Dispensed on a discharged case but missing from its invoice (CH-2)."))
 
-    # AQ-4 cancellation rate by lead time
+    # AQ-4
     d4 = aq4[aq4.booking_month.isin(month_list)]
     f = go.Figure()
     for i, (b, g) in enumerate(sorted(d4.groupby("lead_time_bucket"))):
@@ -184,7 +174,7 @@ def build(data, months, room_type):
     figs.append(("AQ-4", style(f, "Cancellation rate by booking month and lead time (%)", "%"),
                  "Cohort = month the booking was made. Late (<24 h) cancellations carry the $75 BR-08 fee."))
 
-    # AQ-5 A/R aging stacked bar
+    # AQ-5
     f = go.Figure()
     for i, (ct, g) in enumerate(sorted(aq5.groupby("client_type"))):
         g = g.sort_values("aging_bucket")
@@ -194,7 +184,7 @@ def build(data, months, room_type):
     figs.append(("AQ-5", style(f, "Open receivables by days past due (USD, today)", "USD"),
                  "Invoice total minus all payments (client and insurer). Over 30 days past due blocks electives (BR-01)."))
 
-    # AQ-8 tight turnaround %
+    # AQ-8
     d8 = aq8[aq8.month.isin(month_list)]
     f = go.Figure()
     for i, (room, g) in enumerate(sorted(d8.groupby("room_number"))):
@@ -203,7 +193,7 @@ def build(data, months, room_type):
     figs.append(("AQ-8", style(f, "Suite turnovers under 30 min (% of turnovers)", "%"),
                  "Below 30 min there is not enough time to clean and re-sterilise the suite (assumption)."))
 
-    # AQ-6 table
+    # AQ-6
     rows = "".join(
         f"<tr class='{'crit' if r.below_reorder_threshold else ''}'><td>{r.reorder_priority}</td>"
         f"<td>{html.escape(r.trade_name)}</td><td>{r.drug_schedule}</td><td>{r.units_on_hand:g}</td>"
@@ -276,7 +266,7 @@ def render(months=12, room_type="ALL", serve=False):
                    + "".join(opt(m, months) for m in (3, 6, 12)) + "</select> Rooms: "
                    "<select name='room_type' onchange='this.form.submit()'>"
                    + "".join(opt(r, room_type) for r in ("ALL", "SURGERY_SUITE", "EXAM_ROOM")) + "</select></form>")
-    # plotly.js is embedded so the exported file works offline (no CDN at the defense)
+    # plotly.js inline so the file also works offline
     return PAGE.format(plotlyjs=get_plotlyjs(), months=months, last_m=last_m, room_type=room_type, now=db_now, filters=filters,
                        tiles=tiles_html, charts=charts, table=table, user=html.escape(str(user)))
 

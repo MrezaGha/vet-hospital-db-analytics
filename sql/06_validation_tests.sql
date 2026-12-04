@@ -1,37 +1,10 @@
--- ============================================================================
--- MIS 686: ClinicOps Enterprise Database Solution
--- Script: 06_validation_tests.sql
--- Owner: Person C (Analytics & QA Lead)   Verifiers: Person A (schema), Person B (routines)
--- Target: MySQL 8.0+ / AWS RDS
--- Run as admin after 01-05:
---   mysql -h <endpoint> -u admin -p < 06_validation_tests.sql
--- Result table for the report:
---   SELECT * FROM clinicops_qa.test_result ORDER BY test_no;
---
--- T-01..T-15 follow business_rule_matrix_completed.xlsx (A + B).
--- T-16..T-25 are extra boundary, idempotency, reconciliation and analytics
--- checks. Security T-26..T-31 need separate logins: 06c_security_tests.sql.
--- Live rollback demo for the presentation: 06b_rollback_demo.sql.
---
--- How it works
---   * Harness in schema clinicops_qa writes one row per test.
---   * Expected errors are caught with GET DIAGNOSTICS, so the script runs to
---     the end even when the database (correctly) refuses an action.
---   * Each test proves its result with a follow-up query (row counts, stock,
---     status, audit rows), not only "an error happened".
---   * Re-runnable: every run creates a fresh QA client (email qa.run<n>@...)
---     and books a fresh week in 2031 (run n -> 2031-01-06 + 7n days).
---     Test rows stay in the database on purpose: audit rows are immutable
---     (BR-15) and financial rows are FK RESTRICT.
---   * Stable seed IDs from 02_seed_data.sql (B): appointment 1 (COMPLETED,
---     invoice 1), pet 3 / client 2 (invoice 3 in collections -> BR-01),
---     medication 1 Propofol with 2 units on hand (BR-05).
--- ============================================================================
+-- 06_validation_tests.sql
+-- ClinicOps (MIS 686) - Person C
+-- Test cases T-01 to T-25. Results: SELECT * FROM clinicops_qa.test_result;
+-- Each run uses a new QA client and a free week in 2031, so it can be repeated.
+-- Security tests: 06c_security_tests.sql. Rollback demo: 06b_rollback_demo.sql.
 
--- ----------------------------------------------------------------------------
--- Harness. Statements passed to t_expect_* run inside a procedure of
--- clinicops_qa, so they name clinicops_db objects with the schema prefix.
--- ----------------------------------------------------------------------------
+-- Test helpers (statements passed in need the clinicops_db. prefix)
 CREATE DATABASE IF NOT EXISTS clinicops_qa;
 USE clinicops_qa;
 DROP TABLE IF EXISTS test_result;
@@ -51,7 +24,6 @@ DROP PROCEDURE IF EXISTS t_expect_ok;
 DROP PROCEDURE IF EXISTS t_assert;
 DROP PROCEDURE IF EXISTS t_free_slot;
 DELIMITER //
--- Runs p_stmt; PASS if it fails with a message LIKE p_expect_like.
 CREATE PROCEDURE t_expect_error(IN p_id VARCHAR(8), IN p_rule VARCHAR(20), IN p_desc VARCHAR(200),
                                 IN p_stmt TEXT, IN p_expect_like VARCHAR(200))
 BEGIN
@@ -73,7 +45,6 @@ BEGIN
             IF(v_msg LIKE p_expect_like, 'PASS', 'FAIL'));
 END//
 
--- Runs p_stmt; PASS if it succeeds.
 CREATE PROCEDURE t_expect_ok(IN p_id VARCHAR(8), IN p_rule VARCHAR(20), IN p_desc VARCHAR(200), IN p_stmt TEXT)
 BEGIN
     DECLARE v_msg TEXT DEFAULT NULL;
@@ -92,7 +63,6 @@ BEGIN
             'Accepted', COALESCE(CONCAT('Error: ', v_msg), 'Accepted'), IF(v_msg IS NULL, 'PASS', 'FAIL'));
 END//
 
--- Follow-up check; appended to the test row if it exists.
 CREATE PROCEDURE t_assert(IN p_id VARCHAR(8), IN p_rule VARCHAR(20), IN p_desc VARCHAR(200),
                           IN p_expected VARCHAR(150), IN p_actual VARCHAR(150))
 BEGIN
@@ -110,7 +80,6 @@ BEGIN
     END IF;
 END//
 
--- First free 1-hour exam slot (vet + exam room) starting p_from_hours..p_to_hours from now.
 CREATE PROCEDURE t_free_slot(IN p_from_hours INT, IN p_to_hours INT,
                              OUT o_vet INT, OUT o_room INT, OUT o_start DATETIME)
 BEGIN
@@ -137,11 +106,9 @@ DELIMITER ;
 
 USE clinicops_db;
 
--- ----------------------------------------------------------------------------
--- Fixtures: fresh insured QA client + pet, one free week in 2031
--- ----------------------------------------------------------------------------
+-- Test client and pet
 SELECT COUNT(*) INTO @run FROM client WHERE email LIKE 'qa.run%@example.test';
-SET @d = DATE('2031-01-06') + INTERVAL 7 * @run DAY;        -- a Monday
+SET @d = DATE('2031-01-06') + INTERVAL 7 * @run DAY;
 SET @d1 = @d + INTERVAL 1 DAY;
 
 INSERT INTO client (client_type, primary_name, email, phone, address_line, city, postal_code)
@@ -161,11 +128,7 @@ SET @svc_exam = 1;        -- General Wellness Examination
 SELECT COALESCE(SUM(billed), 0) INTO @mtd_before
   FROM vw_aq7_revenue_trend WHERE month = DATE_FORMAT(CURRENT_DATE, '%Y-%m');
 
-
--- ============================================================================
--- T-12  CH-1 happy path (runs first: T-02, T-03, T-22 need this booking)
--- Vet 1, SURG-1, 09:00-11:00, ELECTIVE, good-standing client -> CONFIRMED
--- ============================================================================
+-- T-12 normal booking (first, T-02/T-03/T-22 use it)
 SET @s = @d + INTERVAL 9 HOUR, @e = @d + INTERVAL 11 HOUR, @a12 = NULL;
 CALL clinicops_qa.t_expect_ok('T-12', 'CH-1 / BR-02', 'Book free suite for good-standing client',
      'CALL clinicops_db.sp_book_surgical_appointment(@p_qa, 1, 1, @svc_surg, ''ELECTIVE'', @s, @e, @a12)');
@@ -174,10 +137,7 @@ CALL clinicops_qa.t_assert('T-12', 'CH-1', '', 'status CONFIRMED',
 CALL clinicops_qa.t_assert('T-12', 'CH-1', '', 'audit rows 1',
      (SELECT CONCAT('audit rows ', COUNT(*)) FROM appointment_status_audit WHERE appointment_id = @a12));
 
--- ============================================================================
--- T-01  BR-01: elective blocked for client with invoice > 30 days past due;
---       emergency for the same pet is allowed (seed: pet 3, client 2, invoice 3)
--- ============================================================================
+-- T-01 BR-01 overdue client: elective blocked, emergency allowed
 SELECT COUNT(*) INTO @n_before FROM appointment WHERE pet_id = 3;
 SET @s = @d + INTERVAL 14 HOUR, @e = @d + INTERVAL 16 HOUR, @x = NULL;
 CALL clinicops_qa.t_expect_error('T-01', 'BR-01', 'Elective booking for overdue client rejected, emergency allowed',
@@ -189,30 +149,22 @@ CALL sp_book_surgical_appointment(3, 2, 2, 5, 'EMERGENCY', @s, @e, @x);
 CALL clinicops_qa.t_assert('T-01', 'BR-01', '', 'EMERGENCY CONFIRMED',
      (SELECT CONCAT(appointment_type, ' ', status) FROM appointment WHERE appointment_id = @x));
 
--- ============================================================================
--- T-02  BR-02 room clash: vet 2, SURG-1, 10:00-11:30 overlaps T-12
--- ============================================================================
+-- T-02 BR-02 room clash
 SET @s = @d + INTERVAL 10 HOUR, @e = @d + INTERVAL 690 MINUTE, @x = NULL;
 CALL clinicops_qa.t_expect_error('T-02', 'BR-02', 'Room double booking rejected',
      'CALL clinicops_db.sp_book_surgical_appointment(@p_qa, 2, 1, @svc_surg, ''ELECTIVE'', @s, @e, @x)', '%BR-02%');
 
--- ============================================================================
--- T-03  BR-02 surgeon clash: vet 1, SURG-2, 10:30-12:00 while vet 1 operates in SURG-1
--- ============================================================================
+-- T-03 BR-02 surgeon clash
 SET @s = @d + INTERVAL 630 MINUTE, @e = @d + INTERVAL 12 HOUR, @x = NULL;
 CALL clinicops_qa.t_expect_error('T-03', 'BR-02', 'Surgeon double booking rejected',
      'CALL clinicops_db.sp_book_surgical_appointment(@p_qa, 1, 2, @svc_surg, ''ELECTIVE'', @s, @e, @x)', '%BR-02%');
 
--- ============================================================================
--- T-04  BR-03: surgery service in an EXAM_ROOM
--- ============================================================================
+-- T-04 BR-03 surgery in an exam room
 SET @s = @d + INTERVAL 13 HOUR, @e = @d + INTERVAL 14 HOUR, @x = NULL;
 CALL clinicops_qa.t_expect_error('T-04', 'BR-03', 'Surgery booked into EXAM_ROOM rejected',
      'CALL clinicops_db.sp_book_surgical_appointment(@p_qa, 2, 3, @svc_surg, ''ELECTIVE'', @s, @e, @x)', '%BR-03%');
 
--- ============================================================================
--- T-05  BR-04: COMPLETED -> CHECKED_IN is illegal (seed appointment 1)
--- ============================================================================
+-- T-05 BR-04 COMPLETED -> CHECKED_IN
 SELECT COUNT(*) INTO @aud_before FROM appointment_status_audit WHERE appointment_id = 1;
 CALL clinicops_qa.t_expect_error('T-05', 'BR-04', 'Backward status change rejected',
      'UPDATE clinicops_db.appointment SET status = ''CHECKED_IN'' WHERE appointment_id = 1', '%BR-04%');
@@ -222,10 +174,7 @@ CALL clinicops_qa.t_assert('T-05', 'BR-04', '', 'audit rows unchanged',
      (SELECT IF(COUNT(*) = @aud_before, 'audit rows unchanged', 'audit rows changed')
         FROM appointment_status_audit WHERE appointment_id = 1));
 
--- ============================================================================
--- T-06  BR-05: dispense 4 vials of Propofol when 2 are on hand -> whole
---       dispatch rolls back (no procedure_log, status stays CHECKED_IN)
--- ============================================================================
+-- T-06 BR-05 4 vials requested, 2 on hand
 SET @s = @d1 + INTERVAL 11 HOUR, @e = @d1 + INTERVAL 12 HOUR, @f3 = NULL;
 CALL sp_book_surgical_appointment(@p_qa, 1, 1, @svc_surg, 'ELECTIVE', @s, @e, @f3);
 CALL sp_check_in_and_dispatch(@f3, 'CHECKED_IN', NULL, NULL, NULL, NULL, NULL);
@@ -238,9 +187,7 @@ CALL clinicops_qa.t_assert('T-06', 'BR-05', '', 'procedure rows 0 / CHECKED_IN',
      (SELECT CONCAT('procedure rows ', (SELECT COUNT(*) FROM procedure_log WHERE appointment_id = @f3),
                     ' / ', status) FROM appointment WHERE appointment_id = @f3));
 
--- ============================================================================
--- T-07  BR-06: raise the catalog fee after billing; invoice 1 must not change
--- ============================================================================
+-- T-07 BR-06 fee change after billing
 SELECT total_gross_amount INTO @inv1_total FROM invoice WHERE invoice_id = 1;
 SELECT SUM(line_total) INTO @inv1_lines FROM invoice_line_item WHERE invoice_id = 1;
 SELECT standard_fee INTO @fee5 FROM service_catalog WHERE service_id = 5;
@@ -252,16 +199,13 @@ CALL clinicops_qa.t_assert('T-07', 'BR-06', '', CONCAT('invoice 1 lines ', @inv1
      (SELECT CONCAT('invoice 1 lines ', SUM(line_total)) FROM invoice_line_item WHERE invoice_id = 1));
 CALL clinicops_qa.t_assert('T-07', 'BR-06', '', 'procedure snapshot 2400.00',
      (SELECT CONCAT('procedure snapshot ', billed_fee_snapshot) FROM procedure_log WHERE procedure_log_id = 1));
-UPDATE service_catalog SET standard_fee = @fee5 WHERE service_id = 5;  -- restore
+UPDATE service_catalog SET standard_fee = @fee5 WHERE service_id = 5;
 
--- ============================================================================
--- Fixture F1 for T-16, T-19, T-20, T-25: insured pet through the whole lifecycle
--- vet 1, SURG-1, day+1 08:00-10:00; 1 procedure + 3 drug lines
--- ============================================================================
+-- Case for T-16, T-19, T-20, T-25
 SET @s = @d1 + INTERVAL 8 HOUR, @e = @d1 + INTERVAL 10 HOUR, @f1 = NULL;
 CALL sp_book_surgical_appointment(@p_qa, 1, 1, @svc_surg, 'ELECTIVE', @s, @e, @f1);
 
--- T-16 lifecycle + audit trail (BR-04 forward path)
+-- T-16 forward lifecycle and audit rows
 CALL clinicops_qa.t_expect_ok('T-16', 'BR-04', 'Forward lifecycle accepted and audited',
      'CALL clinicops_db.sp_check_in_and_dispatch(@f1, ''CHECKED_IN'', NULL, NULL, NULL, NULL, NULL)');
 CALL sp_check_in_and_dispatch(@f1, 'IN_SURGERY', @svc_surg, 1, 4, 2.00, 4);     -- Carprofen x2
@@ -276,7 +220,7 @@ CALL clinicops_qa.t_assert('T-16', 'BR-04', '', 'status RECOVERY / audit rows 4'
                     (SELECT COUNT(*) FROM appointment_status_audit WHERE appointment_id = @f1))
         FROM appointment WHERE appointment_id = @f1));
 
--- T-19 discharge happy path: invoice = fn_calculate_billable_total = hand sum; 80/20 split; stock drops
+-- T-19 discharge, invoice total and 80/20 split
 SELECT ROUND(SUM(fee), 2) INTO @hand_total FROM (
     SELECT billed_fee_snapshot AS fee FROM procedure_log WHERE appointment_id = @f1
     UNION ALL
@@ -301,23 +245,20 @@ CALL clinicops_qa.t_assert('T-19', 'BR-07', '', 'COMPLETED / stock -2 -1 -3',
                     (SELECT units_on_hand FROM medication_inventory WHERE medication_id = 8) - @s8)
         FROM appointment a WHERE a.appointment_id = @f1));
 
--- T-25 dashboard reactivity: month-to-date billed in AQ-7 grows by the new invoice
+-- T-25 month-to-date revenue in AQ-7
 CALL clinicops_qa.t_assert('T-25', 'Dashboard', 'New discharge invoice appears in month-to-date revenue (AQ-7)',
      CONCAT('MTD +', @hand_total),
      (SELECT CONCAT('MTD +', ROUND(billed - @mtd_before, 2)) FROM vw_aq7_revenue_trend
        WHERE month = DATE_FORMAT(CURRENT_DATE, '%Y-%m')));
 
--- T-20 idempotency: second discharge rejected, still exactly one invoice
+-- T-20 second discharge
 CALL clinicops_qa.t_expect_error('T-20', 'BR-07', 'Second discharge of the same case rejected',
      'CALL clinicops_db.sp_patient_discharge_settlement(@f1, 6, FALSE)', '%BR-07%');
 CALL clinicops_qa.t_assert('T-20', 'BR-07', '', 'treatment invoices 1',
      (SELECT CONCAT('treatment invoices ', COUNT(*)) FROM invoice
        WHERE appointment_id = @f1 AND invoice_type = 'TREATMENT'));
 
--- ============================================================================
--- T-08  BR-07: inject a failure on the 3rd invoice line -> full rollback
--- Fixture F2: vet 2, SURG-2, day+1 08:00-10:00; 1 procedure + 2 drug lines
--- ============================================================================
+-- T-08 BR-07 failure on 3rd invoice line
 SET @s = @d1 + INTERVAL 8 HOUR, @e = @d1 + INTERVAL 10 HOUR, @f2 = NULL;
 CALL sp_book_surgical_appointment(@p_qa, 2, 2, @svc_surg, 'ELECTIVE', @s, @e, @f2);
 CALL sp_check_in_and_dispatch(@f2, 'CHECKED_IN', NULL, NULL, NULL, NULL, NULL);
@@ -342,10 +283,8 @@ CALL clinicops_qa.t_assert('T-08', 'BR-07', '', 'stock change 0 / balance change
             ' / balance change ', CAST((SELECT outstanding_balance FROM client WHERE client_id = @c_qa) - @bal AS DECIMAL(10,2)),
             ' / ', (SELECT status FROM appointment WHERE appointment_id = @f2)));
 
--- ============================================================================
--- T-09  BR-08: cancel a booking that starts in about 4 hours -> $75 penalty
--- T-18  cancel the same booking again -> rejected, still one penalty invoice
--- ============================================================================
+-- T-09 BR-08 late cancellation
+-- T-18 cancel twice
 CALL clinicops_qa.t_free_slot(3, 20, @v9, @r9, @s9);
 SET @e9 = @s9 + INTERVAL 1 HOUR, @a9 = NULL;
 CALL sp_book_surgical_appointment(@p_qa, @v9, @r9, @svc_exam, 'ELECTIVE', @s9, @e9, @a9);
@@ -365,11 +304,7 @@ CALL clinicops_qa.t_assert('T-18', 'BR-08', '', 'penalty invoices 1',
      (SELECT CONCAT('penalty invoices ', COUNT(*)) FROM invoice
        WHERE appointment_id = @a9 AND invoice_type = 'CANCELLATION_PENALTY'));
 
--- ============================================================================
--- T-10  BR-09: reversed start/end
---   (a) direct INSERT bypassing the SP -> CHECK chk_scheduled_window
---   (b) through the booking SP -> BR-09 message
--- ============================================================================
+-- T-10 BR-09 end before start
 SET @s = @d + INTERVAL 2 DAY + INTERVAL 10 HOUR, @e = @d + INTERVAL 2 DAY + INTERVAL 9 HOUR, @x = NULL;
 CALL clinicops_qa.t_expect_error('T-10', 'BR-09', 'End before start rejected by CHECK constraint',
      'INSERT INTO clinicops_db.appointment (pet_id, veterinarian_id, room_id, planned_service_id, appointment_type, scheduled_start, scheduled_end, status) VALUES (@p_qa, 1, 3, 1, ''ELECTIVE'', @s, @e, ''CONFIRMED'')',
@@ -377,11 +312,7 @@ CALL clinicops_qa.t_expect_error('T-10', 'BR-09', 'End before start rejected by 
 CALL clinicops_qa.t_expect_error('T-10-1', 'BR-09', 'End before start rejected by booking SP',
      'CALL clinicops_db.sp_book_surgical_appointment(@p_qa, 1, 3, 1, ''ELECTIVE'', @s, @e, @x)', '%BR-09%');
 
--- ============================================================================
--- T-11  BR-10: financial reconciliation over ALL invoices
---   a) gross = insurance + copay      b) TREATMENT gross = sum of line_total
---   c) paid_amount = sum of payments  d) invoice client = owner of the pet
--- ============================================================================
+-- T-11 BR-10 invoice reconciliation
 CALL clinicops_qa.t_assert('T-11', 'BR-10', 'Invoices reconcile: split, lines, payments, client',
      'split mismatches 0',
      (SELECT CONCAT('split mismatches ', COUNT(*)) FROM invoice
@@ -404,11 +335,8 @@ CALL clinicops_qa.t_assert('T-11', 'BR-10', '', 'client mismatches 0',
         JOIN patient_pet pp ON pp.pet_id = a.pet_id
        WHERE i.client_id <> pp.client_id));
 
--- ============================================================================
--- T-13  BR-13: receptionist as performing staff -> rejected, nothing written
--- T-14  BR-14: receptionist administers a drug -> rejected, no stock change
--- Fixture F4: vet 2, SURG-2, day+1 11:00-12:00, CHECKED_IN
--- ============================================================================
+-- T-13 BR-13 receptionist as performing staff
+-- T-14 BR-14 receptionist gives medication
 SET @s = @d1 + INTERVAL 11 HOUR, @e = @d1 + INTERVAL 12 HOUR, @f4 = NULL;
 CALL sp_book_surgical_appointment(@p_qa, 2, 2, @svc_surg, 'ELECTIVE', @s, @e, @f4);
 CALL sp_check_in_and_dispatch(@f4, 'CHECKED_IN', NULL, NULL, NULL, NULL, NULL);
@@ -427,9 +355,7 @@ CALL clinicops_qa.t_assert('T-14', 'BR-14', '', 'stock change 0 / procedure rows
                     ' / procedure rows ', (SELECT COUNT(*) FROM procedure_log WHERE appointment_id = @f4),
                     ' / ', status) FROM appointment WHERE appointment_id = @f4));
 
--- ============================================================================
--- T-15  BR-15: audit rows cannot be edited or deleted
--- ============================================================================
+-- T-15 BR-15 audit rows are read-only
 SELECT audit_id, new_status INTO @aud_id, @aud_status
   FROM appointment_status_audit WHERE appointment_id = @a12 ORDER BY audit_id LIMIT 1;
 CALL clinicops_qa.t_expect_error('T-15', 'BR-15', 'Audit row UPDATE and DELETE rejected',
@@ -439,10 +365,8 @@ CALL clinicops_qa.t_expect_error('T-15-1', 'BR-15', 'Audit row DELETE rejected',
 CALL clinicops_qa.t_assert('T-15', 'BR-15', '', CONCAT('row unchanged ', @aud_status),
      (SELECT CONCAT('row unchanged ', new_status) FROM appointment_status_audit WHERE audit_id = @aud_id));
 
--- ============================================================================
--- T-17  BR-04: CANCELLED is terminal (cancelled > 24 h ahead, so no fee)
--- T-21  BR-08 boundary: cancel about 30 h ahead -> no penalty invoice
--- ============================================================================
+-- T-17 CANCELLED is final
+-- T-21 cancellation 30 h ahead, no fee
 SET @s = @d1 + INTERVAL 13 HOUR, @e = @d1 + INTERVAL 14 HOUR, @f7 = NULL;
 CALL sp_book_surgical_appointment(@p_qa, 2, 2, @svc_surg, 'ELECTIVE', @s, @e, @f7);
 CALL sp_cancel_appointment(@f7, 'QA early cancel');
@@ -459,18 +383,13 @@ CALL clinicops_qa.t_assert('T-21', 'BR-08', '', 'CANCELLED / penalty invoices 0'
                     (SELECT COUNT(*) FROM invoice WHERE appointment_id = @a21 AND invoice_type = 'CANCELLATION_PENALTY'))
         FROM appointment WHERE appointment_id = @a21));
 
--- ============================================================================
--- T-22  BR-02 boundary: 11:00-12:00 right after T-12 (09:00-11:00) is allowed
--- ============================================================================
+-- T-22 back-to-back booking
 SET @s = @d + INTERVAL 11 HOUR, @e = @d + INTERVAL 12 HOUR, @x = NULL;
 CALL clinicops_qa.t_expect_ok('T-22', 'BR-02', 'Back-to-back booking (touching, not overlapping) accepted',
      'CALL clinicops_db.sp_book_surgical_appointment(@p_qa, 1, 1, @svc_surg, ''ELECTIVE'', @s, @e, @x)');
 
--- ============================================================================
--- T-23  BR-05 boundary: stock exactly equals the quantity -> accepted, stock 0
--- Fixture F6: vet 1, SURG-1, day+1 13:00-14:00, 3 mL Dextrose (med 8).
--- Stock of med 8 is set to 3 for the test and restored afterwards.
--- ============================================================================
+-- T-23 stock exactly equal to quantity
+-- stock of med 8 is set to 3 for this test and restored after
 SET @s = @d1 + INTERVAL 13 HOUR, @e = @d1 + INTERVAL 14 HOUR, @f6 = NULL;
 CALL sp_book_surgical_appointment(@p_qa, 1, 1, @svc_surg, 'ELECTIVE', @s, @e, @f6);
 CALL sp_check_in_and_dispatch(@f6, 'CHECKED_IN', NULL, NULL, NULL, NULL, NULL);
@@ -483,12 +402,9 @@ CALL clinicops_qa.t_expect_ok('T-23', 'BR-05', 'Dispense exactly the units on ha
 CALL clinicops_qa.t_assert('T-23', 'BR-05', '', 'stock 0 / COMPLETED',
      (SELECT CONCAT('stock ', (SELECT units_on_hand FROM medication_inventory WHERE medication_id = 8),
                     ' / ', status) FROM appointment WHERE appointment_id = @f6));
-UPDATE medication_inventory SET units_on_hand = @s8_orig WHERE medication_id = 8;   -- restore fixture
+UPDATE medication_inventory SET units_on_hand = @s8_orig WHERE medication_id = 8;
 
--- ============================================================================
--- T-24  Analytics verification: each view checked against an independent
---       query written a different way (no CTEs, no shared logic)
--- ============================================================================
+-- T-24 views vs. independent queries
 -- V-1 AQ-1: booked hours of SURG-1 last month
 CALL clinicops_qa.t_assert('T-24', 'AQ-1..AQ-8', 'Analytics views match independent recomputation',
      CONCAT('V1 ', (SELECT ROUND(COALESCE(SUM(TIMESTAMPDIFF(MINUTE, scheduled_start, scheduled_end)), 0) / 60, 1)
@@ -535,7 +451,7 @@ CALL clinicops_qa.t_assert('T-24', '', '',
                    (SELECT ROUND(SUM(amount_paid), 2) FROM payment_transaction)),
      CONCAT('V7 ', (SELECT ROUND(SUM(billed), 2) FROM vw_aq7_revenue_trend), '/',
                    (SELECT ROUND(SUM(collected), 2) FROM vw_aq7_revenue_trend)));
--- V-8 AQ-8: turnovers = past suite cases minus number of (suite, day) groups
+-- V-8 AQ-8: turnovers
 CALL clinicops_qa.t_assert('T-24', '', '',
      CONCAT('V8 ', (SELECT COUNT(*) - COUNT(DISTINCT a.room_id, DATE(a.scheduled_start))
                       FROM appointment a JOIN facility_room r ON r.room_id = a.room_id
@@ -543,9 +459,7 @@ CALL clinicops_qa.t_assert('T-24', '', '',
                        AND a.scheduled_start < CURRENT_DATE)),
      CONCAT('V8 ', (SELECT COALESCE(SUM(turnovers), 0) FROM vw_aq8_suite_turnaround)));
 
--- ----------------------------------------------------------------------------
 -- Results
--- ----------------------------------------------------------------------------
 SELECT test_id, rule_id, description, expected, actual, result
 FROM clinicops_qa.test_result
 ORDER BY test_no, test_id;
